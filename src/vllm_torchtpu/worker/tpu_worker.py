@@ -310,7 +310,7 @@ class TPUWorker(WorkerBase):
         self._dp_size: int = 1
 
     def set_kv_cache_layout(
-        self, kv_cache_layout: str, cp_kv_cache_interleave_size: int
+        self, kv_cache_layout: str
     ) -> None:
         # TPU resolves before model load because layout determines its page
         # geometry. Check the actual loaded backends when engine core publishes
@@ -321,7 +321,7 @@ class TPUWorker(WorkerBase):
                 f"TPU KV cache layout {kv_cache_layout} is incompatible with "
                 f"the loaded attention backends; supported layouts: {supported}"
             )
-        super().set_kv_cache_layout(kv_cache_layout, cp_kv_cache_interleave_size)
+        super().set_kv_cache_layout(kv_cache_layout)
 
     def initialize_cache(self, num_gpu_blocks: int, num_cpu_blocks: int) -> None:
         self.cache_config.num_gpu_blocks = num_gpu_blocks
