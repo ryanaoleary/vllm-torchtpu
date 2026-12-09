@@ -594,7 +594,7 @@ def test_dp_sharded_navit_gathers_every_rank_in_input_order(build_omni, monkeypa
 
     def run(rank, gather):
         monkeypatch.setattr(multimodal, "get_tensor_model_parallel_rank", lambda: rank)
-        monkeypatch.setattr(multimodal, "tensor_model_parallel_all_gather", gather)
+        monkeypatch.setattr(multimodal, "isolated_all_gather", gather)
         return model._run_dp_sharded_navit(images)
 
     for rank in (0, 1):
