@@ -97,6 +97,59 @@ def deinterleave_lane(val: jax.Array) -> tuple[jax.Array, jax.Array]:
     return lhs, rhs
 
 
+_NAMED_FUSE_ACTS: frozenset[str] = frozenset(
+    {
+        "silu",
+        "silu_bf16",
+        "gelu",
+        "gelu_tanh",
+        "swigluoai",
+        "silu_and_mul_with_clamp",
+    }
+)
+_SWIGLUSTEP_PARTS: int = 2
+_SITU_PARTS: int = 3
+
+
+def _is_finite_float_str(raw: str) -> bool:
+    """Return whether ``raw`` parses as a finite floating-point literal.
+
+    Args:
+        raw: Candidate string slice from an encoded activation name.
+
+    Returns:
+        True when ``float(raw)`` succeeds and is finite.
+    """
+    try:
+        return math.isfinite(float(raw))
+    except ValueError:
+        return False
+
+
+def is_valid_fuse_act(fuse_act: str) -> bool:
+    """Return whether ``apply_act_fn`` supports the fused activation ``fuse_act``.
+
+    Args:
+        fuse_act: Non-empty fused activation name to validate.
+
+    Returns:
+        True when ``fuse_act`` matches a supported activation in ``apply_act_fn``.
+    """
+    if fuse_act in _NAMED_FUSE_ACTS:
+        return True
+    if fuse_act.startswith("swiglustep:"):
+        parts = fuse_act.split(":")
+        return len(parts) == _SWIGLUSTEP_PARTS and _is_finite_float_str(parts[1])
+    if fuse_act.startswith("situ:"):
+        parts = fuse_act.split(":")
+        return (
+            len(parts) == _SITU_PARTS
+            and _is_finite_float_str(parts[1])
+            and (parts[2] == "none" or _is_finite_float_str(parts[2]))
+        )
+    return False
+
+
 def apply_act_fn(acc: jax.Array, fuse_act: str | None):
     """Applies a fused activation function to the accumulator.
 
@@ -149,11 +202,18 @@ def align_to(x, a):
     return pl.cdiv(x, a) * a
 
 
-def _get_lhs_sublane_size(dtype: jnp.dtype, size_m: int) -> int:
-    """Sublane block size the kernel processes lhs rows in."""
+def get_lhs_sublane_size(dtype: jnp.dtype, size_m: int) -> int:
+    """Return the sublane block size the kernel processes ``lhs`` rows in.
+
+    Args:
+        dtype: Element dtype of the activation matrix.
+        size_m: Number of activation rows.
+
+    Returns:
+        Sublane block height bounded by ``size_m``.
+    """
     size_lhs_sublane = pltpu.get_tpu_info().get_sublane_tiling(dtype)
-    size_lhs_sublane = min(size_lhs_sublane, size_m)
-    return size_lhs_sublane
+    return min(size_lhs_sublane, size_m)
 
 
 def compact_scale_tile_fits(tile_k: int, quant_block_size: int, size_k: int) -> bool:
@@ -1186,7 +1246,7 @@ def validate_inputs(
 
     assert group_offset.shape == (1,)
 
-    size_lhs_sublane = _get_lhs_sublane_size(lhs.dtype, size_m)
+    size_lhs_sublane = get_lhs_sublane_size(lhs.dtype, size_m)
     if fuse_act is not None:
         num_lanes = pltpu.get_tpu_info().num_lanes
         if size_n % (2 * num_lanes) != 0:
@@ -1376,6 +1436,9 @@ def get_metadata(cfgs: GmmConfigs) -> dict[str, str | int | float]:
     return ret
 
 
+DEFAULT_GMM_VMEM_FRACTION: float = 0.9
+
+
 @jax.jit(
     static_argnames=[
         "tile_info",
@@ -1449,7 +1512,7 @@ def gmm_v2(
     # The extra rows sit past every group, so they add no work, and they are
     # sliced back off the output below.
     size_m = lhs.shape[0]
-    size_lhs_sublane = _get_lhs_sublane_size(lhs.dtype, size_m)
+    size_lhs_sublane = get_lhs_sublane_size(lhs.dtype, size_m)
     padded_size_m = align_to(size_m, size_lhs_sublane)
     if padded_size_m != size_m:
         lhs = jnp.pad(lhs, ((0, padded_size_m - size_m), (0, 0)))
@@ -1461,7 +1524,9 @@ def gmm_v2(
             group_offset = group_offset[None]
 
     if vmem_limit_bytes is None:
-        vmem_limit_bytes = int(pltpu.get_tpu_info().vmem_capacity_bytes * 0.9)
+        vmem_limit_bytes = int(
+            pltpu.get_tpu_info().vmem_capacity_bytes * DEFAULT_GMM_VMEM_FRACTION
+        )
 
     cfgs = make_gmm_configs(
         lhs,
