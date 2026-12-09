@@ -34,6 +34,8 @@ from tests.megakernel.advisor_test_helpers import (
     ROUND_HALF_UNIT_WEIGHT_GB,
     UNBOUNDED_RATE,
     build_csa_shared_owner_profile,
+    build_engram_host_table,
+    build_host_table_profile,
     build_saturation_test_profiles,
     compute_decoder_param_count,
     load_hf_snapshot,
@@ -3825,6 +3827,7 @@ def _strip_non_homogeneous_primitives(
     )
     return dataclasses.replace(
         profile,
+        host_tables=(),
         ced_boundary=0,
         hyper_connection=hyper_connection,
         sparse_attn=sparse_attn,
@@ -3975,10 +3978,22 @@ def _synthetic_primitive_profile(profile_key: str) -> models.ModelProfile:
             ),
         )
     )
-    return {"csa": csa_p, "qsa": qsa_p, "msa": msa_p, "hyper_conn": hc_p}[profile_key]
+    host_ced_p = build_host_table_profile(
+        "synthetic-host-ced-scaling",
+        num_layers=12,
+        ced_boundary=6,
+        host_tables=(build_engram_host_table(),),
+    )
+    return {
+        "csa": csa_p,
+        "qsa": qsa_p,
+        "msa": msa_p,
+        "host_ced": host_ced_p,
+        "hyper_conn": hc_p,
+    }[profile_key]
 
 
-@pytest.mark.parametrize("profile_key", ["csa", "qsa", "msa", "hyper_conn"])
+@pytest.mark.parametrize("profile_key", ["csa", "qsa", "msa", "host_ced", "hyper_conn"])
 @pytest.mark.parametrize("phase", ["decode", "prefill"])
 def test_strip_non_homogeneous_primitives_restores_linear_layer_scaling(
     profile_key: str,
@@ -3988,6 +4003,7 @@ def test_strip_non_homogeneous_primitives_restores_linear_layer_scaling(
     chip = advisor.resolve_chip_spec("tpu7x")
     raw = _synthetic_primitive_profile(profile_key)
     st = _strip_non_homogeneous_primitives(raw)
+    assert st.host_tables == ()
     assert st.ced_boundary == 0
     if raw.hyper_connection is not None:
         assert st.hyper_connection is not None
