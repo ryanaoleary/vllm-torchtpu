@@ -64,15 +64,16 @@ from .models import (
 )
 from .regimes import (
     ParallelismSearchOptions,
+    PhaseMapOptions,
     RegimeSweepOptions,
     advise_regimes,
+    build_bucket_schedule,
     recommend_parallelism,
+    write_bucket_schedule,
 )
 from .report import (
-    build_bucket_schedule,
     render_advisor_html,
     write_advisor_html,
-    write_bucket_schedule,
 )
 from .roofline import experts_hit_busiest
 from .serve import (
@@ -111,11 +112,13 @@ from .specs import (
     SparseAttnSpec,
     SparseCacheOwner,
     SparseCacheReplication,
+    VmemTickBar,
     WorkloadSpec,
     load_measurements,
     load_strict_json,
     measurements_for_phase,
     measurements_for_workload,
+    workload_spec_from_serialized,
 )
 from .text_format import (
     format_advisor_summary,
@@ -138,7 +141,6 @@ from .vmem import (
     validate_advise_inputs,
 )
 from .workbench import (
-    PhaseMapOptions,
     render_workbench_html,
     write_workbench_html,
 )
@@ -191,6 +193,7 @@ __all__ = [
     "SparseCacheReplication",
     "StepCoverageSummary",
     "UnsupportedArchitectureError",
+    "VmemTickBar",
     "WorkbenchServerOptions",
     "WorkloadSpec",
     "XPlaneToolUnavailableError",
@@ -247,6 +250,7 @@ __all__ = [
     "verify_core_limits_sync",
     "vmem",
     "workbench",
+    "workload_spec_from_serialized",
     "write_advisor_html",
     "write_bucket_schedule",
     "write_workbench_html",
