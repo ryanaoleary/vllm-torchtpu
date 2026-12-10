@@ -40,6 +40,11 @@ from vllm.distributed.parallel_state import get_dp_group, get_ep_group, get_tp_g
 from vllm_torchtpu import envs
 from vllm_torchtpu.distributed.ep_mesh import ep_device_ids
 from vllm_torchtpu.distributed.mesh_utils import get_pipeline_stage
+from vllm_torchtpu.kernels.ragged_a2a.exchange_plan import (
+    ExchangePlanGeometry,
+    exchange_plan_supported,
+    replica_plan_supported,
+)
 from vllm_torchtpu.layers.adapter import expert_placement
 from vllm_torchtpu.layers.core.fused_moe_gmm import resolve_onehot_permute_threshold
 from vllm_torchtpu.layers.core.ragged_a2a import (
@@ -426,6 +431,7 @@ class RaggedA2AArmOptions:
     replicas: bool = False
     balanced: bool = False
     copies_per_rank: int = 0
+    conflict_error: type[Exception] = NotImplementedError
 
 
 def ragged_a2a_refusal_reason(
@@ -543,7 +549,7 @@ def arm_ragged_a2a(
             "TPU_MOE_RAGGED_A2A and TPU_MOE_COLLECTION_CHUNK_SIZE both own "
             "the EP exchange; set only one"
         )
-        raise NotImplementedError(msg)
+        raise options.conflict_error(msg)
     # Disarm first so a prebuild error (e.g. stages > 1) never leaves owner
     # combine armed without a matching op spec on the quant method.
     disarm_ragged_a2a(owner, layer)
@@ -568,7 +574,12 @@ def arm_ragged_a2a(
             balanced=options.balanced,
             copies_per_rank=options.copies_per_rank,
         )
-    built_spec = prebuild_ragged_a2a_moe(spec, has_shared_experts=has_shared)
+    try:
+        built_spec = prebuild_ragged_a2a_moe(spec, has_shared_experts=has_shared)
+    except NotImplementedError as err:
+        if options.conflict_error is not NotImplementedError:
+            raise options.conflict_error(str(err)) from err
+        raise
     setattr(owner, RAGGED_A2A_OP_SPEC_ATTR, built_spec)
     arm_owner_combine(layer)
     return True
@@ -701,8 +712,48 @@ def capacity_factors(dp_size: int, *, placed: bool) -> tuple[float, float]:
     return _LARGE_FACTORS_PLACED if placed else _LARGE_FACTORS_LINEAR
 
 
+def supports_replica_balance(*, topk: int, slots_per_rank: int) -> bool:
+    """Return whether ``exchange_plan`` can run per-step replica balancing.
+
+    Checks both the ``replica_plan_table`` capacity envelope (at most 1024
+    physical slots across at most 128 EP ranks) and ``exchange_plan_supported``
+    for decode buckets (``num_tokens=1``; per-step balancing applies to decode
+    buckets ``S <= 128`` and falls back to static replica routing on larger
+    prefill buckets).
+
+    Args:
+        topk: Active experts routed per token.
+        slots_per_rank: Physical expert slots hosted per EP rank.
+
+    Returns:
+        True iff the active ``(dp, tp)`` mesh and slot geometry satisfy both
+        ``replica_plan_supported`` and ``exchange_plan_supported``.
+    """
+    mesh = get_dp_tp_mesh()
+    dp_size = int(mesh.shape[DP_AXIS])
+    tp_size = int(mesh.shape[TP_AXIS])
+    return replica_plan_supported(
+        dp_size * tp_size, slots_per_rank
+    ) and exchange_plan_supported(
+        ExchangePlanGeometry(
+            num_members=dp_size,
+            tp_size=tp_size,
+            num_tokens=1,
+            topk=topk,
+            slots_per_rank=slots_per_rank,
+            order_bits=ROUTE_ORDER_BITS,
+        )
+    )
+
+
 def _validate_replica_spec(spec: RaggedA2AOpSpec) -> None:
     """Reject unsupported replica or replica-plan op specifications."""
+    if spec.copies_per_rank < 0:
+        msg = f"copies_per_rank must be non-negative, got {spec.copies_per_rank}"
+        raise ValueError(msg)
+    if spec.copies_per_rank > 0 and not spec.replicas:
+        msg = "copies_per_rank > 0 requires replicas on the layer"
+        raise ValueError(msg)
     if spec.replicas and not spec.scaled:
         msg = "Expert replicas require scaled experts"
         raise ValueError(msg)
@@ -876,7 +927,8 @@ def _get_op(spec: RaggedA2AOpSpec) -> Callable[..., torch.Tensor]:
     _OPS[spec] = op
     logger.info_once(
         "Ragged A2A MoE armed | topk=%d activation=%s dp=%d tp=%d | "
-        "use_sparse_core=%s onehot_threshold=%d step_routed_rows=%d | shared=%s",
+        "use_sparse_core=%s onehot_threshold=%d step_routed_rows=%d | "
+        "shared=%s replicas=%s balanced=%s copies_per_rank=%d",
         spec.topk,
         spec.activation,
         mesh.shape[DP_AXIS],
@@ -885,6 +937,9 @@ def _get_op(spec: RaggedA2AOpSpec) -> Callable[..., torch.Tensor]:
         spec.onehot_moe_permute_threshold,
         step_routed_rows,
         spec.shared,
+        spec.replicas,
+        spec.balanced,
+        spec.copies_per_rank,
     )
     _log_capacity(mesh, config, step_routed_rows)
     return op
@@ -1084,6 +1139,7 @@ def run_ragged_a2a_layer(
 def _validate_call_tensors(
     batch: RaggedA2ABatch,
     weights: RaggedA2AWeightTensors,
+    copies_per_rank: int,
 ) -> tuple[torch.Tensor, tuple[torch.Tensor, ...]]:
     """Validate runtime tensors and return ``(experts_start, scales)``."""
     if batch.experts_start is None:
@@ -1094,6 +1150,12 @@ def _validate_call_tensors(
         raise ValueError(msg)
     if batch.replica_plan is not None and batch.replicas is None:
         msg = "replica_plan needs replicas on the layer"
+        raise ValueError(msg)
+    if copies_per_rank < 0:
+        msg = f"copies_per_rank must be non-negative, got {copies_per_rank}"
+        raise ValueError(msg)
+    if copies_per_rank > 0 and batch.replicas is None:
+        msg = "copies_per_rank > 0 requires replicas on the layer"
         raise ValueError(msg)
     scales: tuple[torch.Tensor, ...] = (
         (weights.w1_scale, weights.w2_scale)
@@ -1123,7 +1185,9 @@ def ragged_a2a_fused_moe_gmm(
     Returns:
         Output tensor matching ``batch.hidden_states.shape``.
     """
-    experts_start, scales = _validate_call_tensors(batch, weights)
+    experts_start, scales = _validate_call_tensors(
+        batch, weights, options.copies_per_rank
+    )
     spec = RaggedA2AOpSpec(
         topk=options.topk,
         activation=options.activation,

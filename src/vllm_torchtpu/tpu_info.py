@@ -14,6 +14,7 @@
 import functools
 import glob
 import hashlib
+import importlib
 import importlib.util
 import os
 import socket
@@ -98,6 +99,42 @@ def get_chip_version(accelerator_type: str | None = None) -> pltpu.ChipVersion:
             accelerator_type,
         )
         return pltpu.ChipVersion.TPU_7X
+
+
+def get_mxu_column_size(default: int = 128) -> int:
+    """Return the active TPU chip's matrix column width without claiming chips.
+
+    Checks a live initialized TPU accelerator first so a stale or unrecognized
+    ``TPU_ACCELERATOR_TYPE`` never downgrades a 256-column chip to ``default``.
+    On CPU-only hosts, falls back to ``TPU_ACCELERATOR_TYPE`` via
+    ``parse_chip_version`` and ``pltpu.get_tpu_info_for_chip``, returning
+    ``default`` when unset or unrecognized.
+
+    Args:
+        default: Floor column width returned on CPU-only hosts or when
+            ``TPU_ACCELERATOR_TYPE`` is unset/unrecognized.
+
+    Returns:
+        Active chip MXU column size, at least ``default``.
+    """
+    torch_mod = importlib.import_module("torch")
+    if torch_mod.accelerator.is_available():
+        accel_device = torch_mod.accelerator.current_accelerator()
+        if accel_device is not None and accel_device.type == "tpu":
+            return max(default, int(pltpu.get_tpu_info().mxu_column_size))
+    accel = envs.TPU_ACCELERATOR_TYPE
+    if accel:
+        try:
+            chip = parse_chip_version(accel)
+        except ValueError:
+            logger.warning_once(
+                "Unrecognized TPU_ACCELERATOR_TYPE=%r; using %d MXU column size floor.",
+                accel,
+                default,
+            )
+            return default
+        return max(default, int(pltpu.get_tpu_info_for_chip(chip, 1).mxu_column_size))
+    return default
 
 
 def get_libtpu_version() -> str | None:

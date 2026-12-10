@@ -14,11 +14,22 @@
 # The environment variables override should be imported before any other
 # modules to ensure that the environment variables are set before any
 # other modules are imported.
+from typing import TYPE_CHECKING
+
 import vllm_torchtpu.env_override  # noqa: F401
 from vllm_torchtpu import envs
 from vllm_torchtpu.logger import init_logger
 
+if TYPE_CHECKING:
+    import torch
+
 logger = init_logger(__name__)
+
+_HOST_MAP_SOURCE_ATTR = "_tpu_expert_map_source"
+_HOST_MAP_VERSION_ATTR = "_tpu_expert_map_version"
+_HOST_MAP_CACHE_ATTR = "_tpu_expert_map_host"
+_HOST_MAP_PATCH_ATTR = "_tpu_host_expert_map_patch"
+_TENSOR_VERSION_ATTR = "_version"
 
 
 def _patch_vllm_compact_mamba_streaming_input() -> None:
@@ -297,6 +308,42 @@ def _patch_moe_explicit_pcp_collectives() -> None:
     )
 
 
+def sync_host_expert_map_cache(
+    manager: object,
+    device_map: "torch.Tensor | None",
+    host_map: "torch.Tensor | None",
+) -> None:
+    """Update the host expert-map cache on ``manager`` when the patch is active.
+
+    Single source of truth for the host-side cache fields installed by
+    ``_patch_expert_map_host_lookup`` so callers replacing ``_expert_map`` on
+    the host (such as ``expert_placement``) keep ``map_global_to_local`` free
+    of device-to-host transfers without duplicating private attribute names.
+
+    Args:
+        manager: ``ExpertMapManager`` (or compatible test double) whose
+            ``_expert_map`` tensor was just updated.
+        device_map: Device-resident ``_expert_map`` tensor, or ``None``.
+        host_map: Matching CPU ``_expert_map`` tensor, or ``None``.
+    """
+    if not (
+        getattr(type(manager), _HOST_MAP_PATCH_ATTR, False)
+        or _HOST_MAP_CACHE_ATTR in vars(manager)
+    ):
+        return
+    setattr(manager, _HOST_MAP_SOURCE_ATTR, device_map)
+    setattr(
+        manager,
+        _HOST_MAP_VERSION_ATTR,
+        None if device_map is None else int(getattr(device_map, _TENSOR_VERSION_ATTR)),
+    )
+    setattr(
+        manager,
+        _HOST_MAP_CACHE_ATTR,
+        None if host_map is None else host_map.tolist(),
+    )
+
+
 def _patch_expert_map_host_lookup() -> None:
     """Build the expert map on the host and serve host readers from a copy.
 
@@ -339,11 +386,7 @@ def _patch_expert_map_host_lookup() -> None:
         self._expert_map = None if expert_map is None else expert_map.to(device)
         self._expert_mask = None if expert_mask is None else expert_mask.to(device)
         # The device map as built; a fresh tensor starts at version 0.
-        self._tpu_expert_map_source = self._expert_map
-        self._tpu_expert_map_version = (
-            None if self._expert_map is None else self._expert_map._version
-        )
-        self._tpu_expert_map_host = None if expert_map is None else expert_map.tolist()
+        sync_host_expert_map_cache(self, self._expert_map, expert_map)
 
     def _host_expert_map(self) -> list[int]:
         expert_map = self._expert_map
