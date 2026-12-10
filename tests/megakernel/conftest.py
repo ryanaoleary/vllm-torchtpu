@@ -30,6 +30,9 @@ session:
 
 from __future__ import annotations
 
+import contextlib
+import ctypes
+import gc
 import io
 import json
 import os
@@ -71,13 +74,83 @@ def _with_mk_xla_flags(raw_flags: str) -> str:
 
 
 def _mk_roots() -> tuple[Path, ...]:
-    # This directory: both subtrees, `core/` and `adapter/`.
-    return (Path(__file__).resolve().parent,)
+    tests_dir = Path(__file__).resolve().parent.parent
+    return (
+        # This directory: both subtrees, `core/` and `adapter/`.
+        Path(__file__).resolve().parent,
+        # Model folders' megakernel tests (`tests/models/<model>/megakernel`).
+        *(p.resolve() for p in sorted((tests_dir / "models").glob("*/megakernel"))),
+    )
 
 
 def _is_mk_path(path: Path) -> bool:
     resolved = path.resolve()
-    return any(resolved == root or root in resolved.parents for root in _mk_roots())
+    roots = _mk_roots()
+    if any(resolved == root or root in resolved.parents for root in roots):
+        return True
+    # A directory holding only megakernel tests (`tests/models/<model>`).
+    if resolved.is_dir() and any(resolved in root.parents for root in roots):
+        return all(
+            any(root in t.parents for root in roots)
+            for t in resolved.rglob("test_*.py")
+        )
+    return False
+
+
+def _current_rss_bytes() -> int:
+    try:
+        with open("/proc/self/status", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) * 1024
+    except OSError:
+        pass
+    return 0
+
+
+def _tune_cpu_malloc() -> None:
+    """Cap glibc malloc arena bloat and dynamic mmap-threshold growth on Linux.
+
+    XLA:CPU compiles Pallas-interpret kernels on worker threads; without this,
+    glibc spawns per-thread arenas and raises ``M_MMAP_THRESHOLD`` up to 32 MiB,
+    trapping >1 GiB of freed compilation buffers across serial CPU tests.
+    """
+    if sys.platform != "linux":
+        return
+    with contextlib.suppress(OSError, AttributeError):
+        libc = ctypes.CDLL("libc.so.6")
+        libc.mallopt(-3, 256 * 1024)  # M_MMAP_THRESHOLD = 256 KiB
+        libc.mallopt(-1, 256 * 1024)  # M_TRIM_THRESHOLD = 256 KiB
+        libc.mallopt(-8, 4)  # M_ARENA_MAX = 4
+
+
+def reclaim_cpu_memory(*, clear_caches: bool = False) -> None:
+    """Reclaim CPU test memory without importing or initializing JAX."""
+    if not _xla_cpu_initialized():
+        return
+    gc.collect()
+    rss = _current_rss_bytes()
+    if clear_caches or rss >= 2000 * 1024 * 1024:
+        jax_mod = sys.modules.get("jax")
+        if jax_mod is not None:
+            jax_mod.clear_caches()
+        gc.collect()
+    with contextlib.suppress(OSError, AttributeError):
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+
+
+def _teardown_reclaim_cpu(item: pytest.Item, nextitem: pytest.Item | None) -> None:
+    if item.get_closest_marker("tpu_test") is not None:
+        return
+    mod_path = Path(item.path).resolve()
+    if not _is_mk_path(mod_path):
+        return
+    rss = _current_rss_bytes()
+    if rss < 1500 * 1024 * 1024:
+        return
+    next_mod = Path(nextitem.path).resolve() if nextitem is not None else None
+    switching_module = next_mod != mod_path
+    reclaim_cpu_memory(clear_caches=switching_module)
 
 
 def _xla_cpu_initialized() -> bool:
@@ -181,6 +254,11 @@ class _ChildStreamPlugin:
         }
         self._stream.write(json.dumps(payload) + "\n")
         self._stream.flush()
+
+    def pytest_runtest_teardown(
+        self, item: pytest.Item, nextitem: pytest.Item | None
+    ) -> None:
+        _teardown_reclaim_cpu(item, nextitem)
 
     def pytest_sessionfinish(self, session: pytest.Session, exitstatus: int) -> None:
         self._stream.close()
@@ -367,6 +445,12 @@ class _ParentIsolationPlugin:
         ihook.pytest_runtest_logfinish(nodeid=item.nodeid, location=item.location)
         return True
 
+    def pytest_runtest_teardown(
+        self, item: pytest.Item, nextitem: pytest.Item | None
+    ) -> None:
+        if not self._runners:
+            _teardown_reclaim_cpu(item, nextitem)
+
     def pytest_sessionfinish(self, session: pytest.Session, exitstatus: int) -> None:
         for mod_path in list(self._runners):
             self._runners.pop(mod_path).close(terminate=True)
@@ -380,6 +464,7 @@ def register_megakernel_cpu_plugin(config: pytest.Config) -> None:
     if config.pluginmanager.has_plugin(_PLUGIN_NAME):
         return
     if os.environ.get(_ENV_ACTIVE) == "1":
+        _tune_cpu_malloc()
         config.pluginmanager.register(
             _ChildStreamPlugin(
                 os.environ[_ENV_NODEIDS], int(os.environ[_ENV_STREAM_FD])
@@ -388,6 +473,7 @@ def register_megakernel_cpu_plugin(config: pytest.Config) -> None:
         )
         return
     if _targets_only_megakernel(config) and not _xla_cpu_initialized():
+        _tune_cpu_malloc()
         os.environ["XLA_FLAGS"] = _with_mk_xla_flags(os.environ.get("XLA_FLAGS", ""))
     config.pluginmanager.register(_ParentIsolationPlugin(), _PLUGIN_NAME)
 
@@ -506,6 +592,50 @@ def pytest_runtest_call(item: pytest.Item) -> None:
 
 def pytest_configure(config: pytest.Config) -> None:
     register_megakernel_cpu_plugin(config)
+
+
+def route_lazy_loggers(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Route the lazy vLLM loggers of the megakernel runtime and of any loaded
+    model folder (`vllm_torchtpu.models.*`) to `logging` when vLLM is absent
+    (CPU)."""
+    import importlib
+    import logging
+
+    importlib.import_module("vllm_torchtpu.megakernel.adapter.driver")
+    prefixes = ("vllm_torchtpu.megakernel.adapter.", "vllm_torchtpu.models.")
+    for name in sorted(sys.modules):
+        if not name.startswith(prefixes):
+            continue
+        lazy = getattr(sys.modules[name], "logger", None)
+        if not callable(getattr(lazy, "_resolve", None)):
+            continue
+        try:
+            lazy._resolve()
+        except ModuleNotFoundError:
+            monkeypatch.setattr(lazy, "_logger", logging.getLogger(lazy._name))
+
+
+def tpu_mesh(R: int) -> Any:
+    """Return an `R`-device TPU `Mesh`; skips without a TPU backend, fails
+    when the TPU stays busy."""
+    import numpy as np
+    from jax.sharding import Mesh
+
+    devs = _probe_tpu_devices()
+    if len(devs) < R:
+        pytest.skip(f"Requires >= {R} TPU devices, found {len(devs)}")
+    return Mesh(np.asarray(devs[:R]), ("tp",))
+
+
+def host_device(fallback: Any) -> Any:
+    """Prefer CPU for reference input construction when available, else `fallback`."""
+    import jax
+
+    try:
+        cpu_devs = jax.devices("cpu")
+    except RuntimeError:
+        cpu_devs = []
+    return cpu_devs[0] if cpu_devs else fallback
 
 
 @pytest.fixture
