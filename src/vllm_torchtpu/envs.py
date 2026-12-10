@@ -108,6 +108,7 @@ if TYPE_CHECKING:
     TPU_ENABLE_GDN_DYNAMIC_TILING: bool = False
     TPU_GDN_PREFILL_CHECKPOINT: bool = True
     TPU_MOE_SKIP_PADDED_TOKENS: bool = False
+    TPU_MOE_RAGGED_A2A: bool = False
     TPU_MOE_HIERARCHICAL_EP: bool = False
     TPU_MOE_ROUTER_TOPK: str = "rowmax"
     TPU_MOE_EP_HIER_RS: str = "off"
@@ -394,13 +395,14 @@ def env_str(env_name: str, default: str) -> Callable[[], str]:
 
 def env_optional_bool(env_name: str) -> Callable[[], bool | None]:
     """
-    Same parsing as ``env_bool``, but an unset variable reads as ``None`` so
-    callers can tell "explicitly disabled" from "not configured".
+    Same parsing as ``env_bool``, but an unset or blank variable reads as
+    ``None`` so callers can tell "explicitly disabled" from "not configured".
     """
     parse_bool = env_bool(env_name)
 
     def _get_optional_bool_env() -> bool | None:
-        if not os.getenv(env_name):
+        value = os.getenv(env_name)
+        if value is None or value.strip() == "":
             return None
         return parse_bool()
 
@@ -452,6 +454,22 @@ def env_positive_int_or_none(env_name: str) -> Callable[[], int | None]:
         return value
 
     return _get_positive_int_or_none_env
+
+
+_OPTIONAL_SKIP_PADDED_TOKENS = env_optional_bool("TPU_MOE_SKIP_PADDED_TOKENS")
+
+
+def ragged_a2a_skip_padded_tokens() -> bool:
+    """Resolve padded-token dropping for armed Ragged A2A MoE layers.
+
+    Returns explicit ``TPU_MOE_SKIP_PADDED_TOKENS`` when set; otherwise
+    defaults to ``True`` while ``TPU_MOE_RAGGED_A2A`` is enabled without
+    flipping ``envs.TPU_MOE_SKIP_PADDED_TOKENS`` for non-Ragged-A2A layers.
+    """
+    explicit = _OPTIONAL_SKIP_PADDED_TOKENS()
+    if explicit is not None:
+        return explicit
+    return bool(environment_variables["TPU_MOE_RAGGED_A2A"]())
 
 
 environment_variables: dict[str, Callable[[], Any]] = {
@@ -874,6 +892,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Skip padded tokens from MoE, otherwise they will route like
     # real tokens and activate experts whose output is thrown away.
     "TPU_MOE_SKIP_PADDED_TOKENS": env_bool("TPU_MOE_SKIP_PADDED_TOKENS"),
+    # Run expert-parallel MoE dispatch and combine via the canonical ragged
+    # all-to-all exchange and owner-combine path instead of full-step
+    # all-gather / reduce-scatter.
+    "TPU_MOE_RAGGED_A2A": env_bool("TPU_MOE_RAGGED_A2A"),
     # Hierarchical MoE parallelism: expert-parallel between chips,
     # tensor-parallel between the two chiplets of a chip. Off by
     # default; it helps only at low concurrency, where the MoE is
