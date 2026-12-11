@@ -276,6 +276,8 @@ def test_qwen4_exp_import_hierarchy_is_strictly_top_down_and_independent() -> No
         "adapter.moe",
         "adapter.router",
         "distributed.mesh",
+        "distributed.sequence_parallel",
+        "ops.token_padding",
     }
     assert local("layers/attention/__init__.py") <= {"layers.attention.attention"}
     assert local("model.py") <= {

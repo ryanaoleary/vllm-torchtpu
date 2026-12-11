@@ -29,6 +29,7 @@ import torch
 from torch import _check as torch_check
 from torch import nn
 from vllm.compilation.decorators import support_torch_compile
+from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
     QwenGatedDeltaNetAttention,
@@ -75,6 +76,8 @@ if TYPE_CHECKING:
 
     from transformers import Qwen3NextConfig, Qwen4ExpTextConfig
     from vllm.config import VllmConfig
+
+    from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
 
 
 def _hc_config(vllm_config: VllmConfig) -> HyperConnectionConfig:
@@ -195,6 +198,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         input_ids: torch.Tensor | None,
+        num_valid_tokens: torch.Tensor | None = None,
     ) -> torch.Tensor:
         num_tokens = positions.shape[-1]
 
@@ -242,7 +246,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
         # Step 3.1: HC for MLP layer.
         block_input, residuals = self.mlp_hyper_connection.mix(hidden_states)
         # Step 3.2: MLP layer.
-        block_output = self.mlp(block_input)
+        block_output = self.mlp(block_input, num_valid_tokens=num_valid_tokens)
         # Step 3.3: HC and MLP combine layer.
         return self.mlp_hyper_connection.combine(block_output, residuals)
 
@@ -278,7 +282,7 @@ class Qwen4ExpModel(nn.Module):
             config.hidden_size,
             prefix=f"{prefix}.embed_tokens",
         )
-        self.layers = nn.ModuleList(
+        layers = [
             Qwen4ExpDecoderLayer(
                 vllm_config,
                 prefix=f"{prefix}.layers.{idx}",
@@ -286,7 +290,16 @@ class Qwen4ExpModel(nn.Module):
                 and (idx > 0 or self.shard_input_embeds),
             )
             for idx in range(config.num_hidden_layers)
-        )
+        ]
+        self.layers = nn.ModuleList(layers)
+        # _num_valid_tokens reads the step's token count from one
+        # indexed_attention layer's metadata. They all share the step's
+        # query_start_loc, so the first will do.
+        self._metadata_key: str | None = None
+        for layer in layers:
+            if layer.layer_type == "indexed_attention":
+                self._metadata_key = layer.self_attn.attn.layer_name
+                break
         # Reduces the hc_count streams to the single stream fed to lm_head.
         # It only mixes, so it has no block_inject_weight.
         self.hyper_connection_mixer = GatedResidual(
@@ -295,6 +308,30 @@ class Qwen4ExpModel(nn.Module):
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
+
+    def _num_valid_tokens(self) -> torch.Tensor | None:
+        """Returns the step's 1-element int32 real token count.
+
+        The runner fills padded request slots with the last query_start_loc
+        entry, so that entry counts the step's real tokens. Reading it here
+        keeps the count a forward input instead of the process-global
+        layers.adapter.token_padding state. Returns None outside a forward
+        context or when the metadata has no entry for this model's layers.
+        """
+        if self._metadata_key is None or not is_forward_context_available():
+            return None
+        attn_metadata = get_forward_context().attn_metadata
+        if (
+            not isinstance(attn_metadata, dict)
+            or self._metadata_key not in attn_metadata
+        ):
+            return None
+        metadata = cast("dict[str, AttentionMetadata]", attn_metadata)[
+            self._metadata_key
+        ]
+        query_start_loc = metadata.query_start_loc
+        assert isinstance(query_start_loc, torch.Tensor)
+        return query_start_loc[-1:]
 
     def forward(
         self,
@@ -316,8 +353,9 @@ class Qwen4ExpModel(nn.Module):
             assert self.tp_rank is not None
             inputs_embeds = sp_shard(inputs_embeds, tp_rank=self.tp_rank)
         hidden_states = inputs_embeds.repeat(1, self.hc_count)
+        num_valid_tokens = self._num_valid_tokens()
         for layer in self.layers:
-            hidden_states = layer(positions, hidden_states, input_ids)
+            hidden_states = layer(positions, hidden_states, input_ids, num_valid_tokens)
         hidden_states, _ = self.hyper_connection_mixer.mix(hidden_states)
         if self.sequence_parallel:
             hidden_states = sp_all_gather(hidden_states, num_tokens=positions.shape[-1])
